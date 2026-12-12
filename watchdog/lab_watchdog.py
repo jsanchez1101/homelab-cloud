@@ -19,6 +19,14 @@ Optional, for running it at home instead of on a cloud VM:
     LAB_REPORTER_IP  address reports must come from (default: LAB_REPORTER's address in LAB_HOSTS)
     LAB_KEY_FILE     service-account key allowed to write only to LAB_BUCKET (default: the VM's
                      metadata-server identity). Needs the `cryptography` package to sign.
+    LAB_R2_ENDPOINT  publish to Cloudflare R2 instead of Cloud Storage: the account's S3 endpoint,
+                     https://<account id>.r2.cloudflarestorage.com. LAB_BUCKET is then the R2 bucket.
+    LAB_R2_KEY_FILE  JSON {"access_key_id", "secret_access_key"} for an R2 token limited to that bucket
+                     (Object Read & Write). Required with LAB_R2_ENDPOINT.
+    LAB_GIST_ID      publish to a GitHub gist instead (no cloud billing needed): the gist's id. The site reads
+                     https://gist.githubusercontent.com/<user>/<id>/raw/status.json, which GitHub caches for up
+                     to 5 minutes, so the heartbeat drops to 3 minutes to stay inside the site's 12-minute limit.
+    LAB_GITHUB_TOKEN_FILE  file holding a GitHub token with only the "gist" scope. Required with LAB_GIST_ID.
     LAB_PAUSE_FILE   JSON file whose "holders" map ({id: start epoch seconds}) marks the lab as paused
                      on purpose, e.g. agent mode's hold record. While a hold is active the status
                      carries "paused": {"since", "reason"} so the site can say paused, not offline.
@@ -66,6 +74,12 @@ REPORTER_IP = os.environ.get("LAB_REPORTER_IP") or HOSTS.get(os.environ.get("LAB
 LISTEN = os.environ.get("LAB_LISTEN", "")
 KEY_FILE = os.environ.get("LAB_KEY_FILE", "")
 PAUSE_FILE = os.environ.get("LAB_PAUSE_FILE", "")
+R2_ENDPOINT = os.environ.get("LAB_R2_ENDPOINT", "").rstrip("/")
+R2_KEY_FILE = os.environ.get("LAB_R2_KEY_FILE", "")
+GIST_ID = os.environ.get("LAB_GIST_ID", "")
+GITHUB_TOKEN_FILE = os.environ.get("LAB_GITHUB_TOKEN_FILE", "")
+if GIST_ID:
+    HEARTBEAT = 180  # gist raw files sit in GitHub's cache for up to 5 minutes
 PAUSE_REASON = "Paused for local AI model work"
 
 lock = threading.Lock()
@@ -252,7 +266,59 @@ def access_token():
         return json.load(resp)["access_token"]
 
 
+def sigv4_put(endpoint, bucket, key, body, headers, access_key, secret_key, now=None, region="auto"):
+    """An AWS Signature V4 signed PUT (R2's S3 API), standard library only. Returns the Request."""
+    import hashlib
+    import hmac
+    now = now or datetime.now(timezone.utc)
+    amz_date, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
+    host = urllib.parse.urlsplit(endpoint).netloc
+    path = "/" + urllib.parse.quote(f"{bucket}/{key}")
+    payload_hash = hashlib.sha256(body).hexdigest()
+    signed = {k.lower(): v.strip() for k, v in headers.items()}
+    signed.update({"host": host, "x-amz-content-sha256": payload_hash, "x-amz-date": amz_date})
+    names = sorted(signed)
+    canonical = "\n".join(["PUT", path, "", *(f"{n}:{signed[n]}" for n in names), "", ";".join(names), payload_hash])
+    scope = f"{day}/{region}/s3/aws4_request"
+    to_sign = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canonical.encode()).hexdigest()])
+    k = ("AWS4" + secret_key).encode()
+    for part in (day, region, "s3", "aws4_request"):
+        k = hmac.new(k, part.encode(), hashlib.sha256).digest()
+    signature = hmac.new(k, to_sign.encode(), hashlib.sha256).hexdigest()
+    auth = (f"AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={';'.join(names)}, "
+            f"Signature={signature}")
+    out = {n: signed[n] for n in names if n != "host"}
+    out["Authorization"] = auth
+    return urllib.request.Request(f"{endpoint}{path}", data=body, method="PUT", headers=out)
+
+
+def publish_r2(status):
+    with open(R2_KEY_FILE) as f:
+        creds = json.load(f)
+    body = json.dumps(status, separators=(",", ":")).encode()
+    req = sigv4_put(R2_ENDPOINT, BUCKET, OBJECT, body,
+                    {"content-type": "application/json", "cache-control": "public, max-age=30"},
+                    creds["access_key_id"], creds["secret_access_key"])
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        resp.read()
+
+
+def publish_gist(status):
+    with open(GITHUB_TOKEN_FILE) as f:
+        token = f.read().strip()
+    body = json.dumps({"files": {OBJECT: {"content": json.dumps(status, separators=(",", ":"))}}}).encode()
+    req = urllib.request.Request(f"https://api.github.com/gists/{GIST_ID}", data=body, method="PATCH",
+                                 headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                                          "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "lab-watchdog"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        resp.read()
+
+
 def publish(status):
+    if GIST_ID:
+        return publish_gist(status)
+    if R2_ENDPOINT:
+        return publish_r2(status)
     # Multipart upload so the object carries its own short cache lifetime.
     # The bucket default is max-age=3600, which would show stale status for an hour.
     meta = {"name": OBJECT, "contentType": "application/json",
@@ -356,6 +422,10 @@ def save_events(events):
 def main():
     if not BUCKET or not HOSTS or not REPORTER_IP:
         sys.exit("Set LAB_BUCKET, LAB_HOSTS and LAB_REPORTER (see lab-watchdog.env.example).")
+    if GIST_ID and not GITHUB_TOKEN_FILE:
+        sys.exit("LAB_GIST_ID needs LAB_GITHUB_TOKEN_FILE.")
+    if R2_ENDPOINT and not R2_KEY_FILE:
+        sys.exit("LAB_R2_ENDPOINT needs LAB_R2_KEY_FILE.")
     threading.Thread(target=serve, daemon=True).start()
     published, published_at = None, 0.0
     started = time.time()
