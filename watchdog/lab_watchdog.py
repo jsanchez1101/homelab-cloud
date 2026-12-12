@@ -23,6 +23,10 @@ Optional, for running it at home instead of on a cloud VM:
                      https://<account id>.r2.cloudflarestorage.com. LAB_BUCKET is then the R2 bucket.
     LAB_R2_KEY_FILE  JSON {"access_key_id", "secret_access_key"} for an R2 token limited to that bucket
                      (Object Read & Write). Required with LAB_R2_ENDPOINT.
+    LAB_GIST_ID      publish to a GitHub gist instead (no cloud billing needed): the gist's id. The site reads
+                     https://gist.githubusercontent.com/<user>/<id>/raw/status.json, which GitHub caches for up
+                     to 5 minutes, so the heartbeat drops to 3 minutes to stay inside the site's 12-minute limit.
+    LAB_GITHUB_TOKEN_FILE  file holding a GitHub token with only the "gist" scope. Required with LAB_GIST_ID.
     LAB_PAUSE_FILE   JSON file whose "holders" map ({id: start epoch seconds}) marks the lab as paused
                      on purpose, e.g. agent mode's hold record. While a hold is active the status
                      carries "paused": {"since", "reason"} so the site can say paused, not offline.
@@ -72,6 +76,10 @@ KEY_FILE = os.environ.get("LAB_KEY_FILE", "")
 PAUSE_FILE = os.environ.get("LAB_PAUSE_FILE", "")
 R2_ENDPOINT = os.environ.get("LAB_R2_ENDPOINT", "").rstrip("/")
 R2_KEY_FILE = os.environ.get("LAB_R2_KEY_FILE", "")
+GIST_ID = os.environ.get("LAB_GIST_ID", "")
+GITHUB_TOKEN_FILE = os.environ.get("LAB_GITHUB_TOKEN_FILE", "")
+if GIST_ID:
+    HEARTBEAT = 180  # gist raw files sit in GitHub's cache for up to 5 minutes
 PAUSE_REASON = "Paused for local AI model work"
 
 lock = threading.Lock()
@@ -295,7 +303,20 @@ def publish_r2(status):
         resp.read()
 
 
+def publish_gist(status):
+    with open(GITHUB_TOKEN_FILE) as f:
+        token = f.read().strip()
+    body = json.dumps({"files": {OBJECT: {"content": json.dumps(status, separators=(",", ":"))}}}).encode()
+    req = urllib.request.Request(f"https://api.github.com/gists/{GIST_ID}", data=body, method="PATCH",
+                                 headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                                          "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "lab-watchdog"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        resp.read()
+
+
 def publish(status):
+    if GIST_ID:
+        return publish_gist(status)
     if R2_ENDPOINT:
         return publish_r2(status)
     # Multipart upload so the object carries its own short cache lifetime.
@@ -401,6 +422,8 @@ def save_events(events):
 def main():
     if not BUCKET or not HOSTS or not REPORTER_IP:
         sys.exit("Set LAB_BUCKET, LAB_HOSTS and LAB_REPORTER (see lab-watchdog.env.example).")
+    if GIST_ID and not GITHUB_TOKEN_FILE:
+        sys.exit("LAB_GIST_ID needs LAB_GITHUB_TOKEN_FILE.")
     if R2_ENDPOINT and not R2_KEY_FILE:
         sys.exit("LAB_R2_ENDPOINT needs LAB_R2_KEY_FILE.")
     threading.Thread(target=serve, daemon=True).start()
